@@ -93,7 +93,9 @@ static ALWAYS_INLINE void threadSelfRestrict()
         RELEASE_ASSERT_NOT_REACHED();
 }
 
-#elif CPU(ARM64)
+// iOS has no pthread_jit_write_protect_np: a process there may not map memory both writable and executable,
+// so the fast permission switch does not exist.
+#elif CPU(ARM64) && !OS(IOS_FAMILY)
 #include <pthread.h>
 
 template <MemoryRestriction restriction>

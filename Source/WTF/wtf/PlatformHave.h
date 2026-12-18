@@ -65,6 +65,10 @@
 #if CPU(ADDRESS64)
 #if HAVE(36BIT_ADDRESS)
 #define WTF_OS_CONSTANT_EFFECTIVE_ADDRESS_WIDTH 36
+/* A port that is not Cocoa building for iOS (JSCOnly) lays its objects out like its macOS build, whose AoT images it
+   shares, and its simulator processes run in the Mac's address space: use the macOS width. */
+#elif OS(IOS_FAMILY) && !PLATFORM(COCOA)
+#define WTF_OS_CONSTANT_EFFECTIVE_ADDRESS_WIDTH 47
 /* iOS simulators lie about the size of the address space */
 #elif OS(DARWIN) && !PLATFORM(IOS_FAMILY_SIMULATOR)
 #define WTF_OS_CONSTANT_EFFECTIVE_ADDRESS_WIDTH (WTF::getMSBSet(MACH_VM_MAX_ADDRESS) + 1)

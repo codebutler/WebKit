@@ -330,6 +330,10 @@
 #if BCPU(ADDRESS64)
 #if BHAVE(36BIT_ADDRESS)
 #define BOS_EFFECTIVE_ADDRESS_WIDTH 36
+/* A port that is not Cocoa building for iOS: the macOS width (see WTF's PlatformHave.h). The CMake build above defines
+   no iOS platform macros, so read the SDK's own. */
+#elif BOS(DARWIN) && !BPLATFORM(COCOA) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define BOS_EFFECTIVE_ADDRESS_WIDTH 47
 /* iOS simulators lie about the size of the address space */
 #elif BOS(DARWIN) && !BPLATFORM(IOS_FAMILY_SIMULATOR)
 #define BOS_EFFECTIVE_ADDRESS_WIDTH (bmalloc::getMSBSetConstexpr(MACH_VM_MAX_ADDRESS) + 1)

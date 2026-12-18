@@ -103,14 +103,16 @@
 #define JSC_BUILD_TARGET_HAS_FLOAT16 0
 #endif
 
-// Every ARM64 CPU that runs macOS has FRINT and SHA3.
-#if HAVE(FRINT_INSTRUCTION) || OS(MACOS)
+// Every ARM64 CPU that runs macOS has FRINT and SHA3. A build for iOS that is not Cocoa (the JSCOnly port) targets
+// the same CPU floor as its macOS build (-mcpu=apple-m1, an A14 or later), so it assumes the same features and its
+// AoT images stay interchangeable with the macOS build's.
+#if HAVE(FRINT_INSTRUCTION) || OS(MACOS) || (OS(IOS_FAMILY) && !PLATFORM(COCOA))
 #define JSC_BUILD_TARGET_HAS_FRINT 1
 #else
 #define JSC_BUILD_TARGET_HAS_FRINT 0
 #endif
 
-#if HAVE(SHA3_INSTRUCTION) || OS(MACOS)
+#if HAVE(SHA3_INSTRUCTION) || OS(MACOS) || (OS(IOS_FAMILY) && !PLATFORM(COCOA))
 #define JSC_BUILD_TARGET_HAS_SHA3 1
 #else
 #define JSC_BUILD_TARGET_HAS_SHA3 0
