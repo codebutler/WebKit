@@ -34,13 +34,10 @@
 #if OS(DARWIN)
 #include <mach/mach.h>
 #if OS(IOS_FAMILY)
-// iOS has no <mach/mach_vm.h>. Its vm_ calls take the same 64-bit addresses.
-#define FFI_STUBS_VM(name) vm_##name
-using FFIStubsVMAddress = vm_address_t;
+// The iOS SDKs have no <mach/mach_vm.h>, but libSystem exports the calls.
+#include <wtf/spi/cocoa/MachVMSPI.h>
 #else
 #include <mach/mach_vm.h>
-#define FFI_STUBS_VM(name) mach_vm_##name
-using FFIStubsVMAddress = mach_vm_address_t;
 #endif
 #endif
 #endif
@@ -88,16 +85,16 @@ std::optional<Stubs::BlockOfCallbackEntries> Stubs::tryMapCallbackEntries() cons
     size_t codeSize = m_callbackEntries.pages.size();
     size_t regionSize = codeSize + m_callbackEntries.contextSize;
 #if OS(DARWIN)
-    FFIStubsVMAddress region = 0;
-    if (FFI_STUBS_VM(allocate)(mach_task_self(), &region, regionSize, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
+    mach_vm_address_t region = 0;
+    if (mach_vm_allocate(mach_task_self(), &region, regionSize, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
         return std::nullopt;
 
-    FFIStubsVMAddress target = region;
+    mach_vm_address_t target = region;
     vm_prot_t currentProtection;
     vm_prot_t maximumProtection;
-    kern_return_t result = FFI_STUBS_VM(remap)(mach_task_self(), &target, codeSize, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), reinterpret_cast<FFIStubsVMAddress>(pages), FALSE, &currentProtection, &maximumProtection, VM_INHERIT_SHARE);
+    kern_return_t result = mach_vm_remap(mach_task_self(), &target, codeSize, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), reinterpret_cast<mach_vm_address_t>(pages), FALSE, &currentProtection, &maximumProtection, VM_INHERIT_SHARE);
     if (result != KERN_SUCCESS || !(currentProtection & VM_PROT_EXECUTE)) {
-        FFI_STUBS_VM(deallocate)(mach_task_self(), region, regionSize);
+        mach_vm_deallocate(mach_task_self(), region, regionSize);
         return std::nullopt;
     }
     auto* code = reinterpret_cast<uint8_t*>(region);

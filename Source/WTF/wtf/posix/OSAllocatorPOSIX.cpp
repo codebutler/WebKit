@@ -56,7 +56,12 @@
 #if OS(DARWIN)
 
 #include <mach/mach.h>
+#if OS(IOS_FAMILY)
+// The iOS SDKs have no <mach/mach_vm.h>, but libSystem exports the calls.
+#include <wtf/spi/cocoa/MachVMSPI.h>
+#else
 #include <mach/mach_vm.h>
+#endif
 #include <mach/task.h>
 
 #define BUN_MACOSX 1

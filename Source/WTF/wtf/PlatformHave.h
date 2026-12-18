@@ -223,7 +223,8 @@
 #define HAVE_PTHREAD_SETNAME_NP 1
 #endif
 
-#if OS(DARWIN)
+/* The iOS SDKs have no readline. */
+#if OS(DARWIN) && !OS(IOS_FAMILY)
 #define HAVE_READLINE 1
 #endif
 

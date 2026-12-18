@@ -36,7 +36,12 @@
 #include <crt_externs.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
+#if OS(IOS_FAMILY)
+// The iOS SDKs have no <mach/mach_vm.h>, but libSystem exports the calls.
+#include <wtf/spi/cocoa/MachVMSPI.h>
+#else
 #include <mach/mach_vm.h>
+#endif
 #endif
 #if OS(LINUX) || OS(FREEBSD)
 #include <fcntl.h>
