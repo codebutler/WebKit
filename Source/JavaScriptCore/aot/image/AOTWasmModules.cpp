@@ -14,6 +14,7 @@
 #if ENABLE(WEBASSEMBLY_OMGJIT)
 #include "AOTImageFormat.h"
 #include "AOTLimits.h"
+#include "AOTPhaseTimes.h"
 #include "AOTSectionLinker.h"
 #include "AOTSort.h"
 #include "AOTThreads.h"
@@ -54,7 +55,9 @@
 #include <limits>
 #include <type_traits>
 #include <wtf/HashSet.h>
+#include <wtf/Lock.h>
 #include <wtf/MathExtras.h>
+#include <wtf/MonotonicTime.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/Base64.h>
 #include <wtf/text/MakeString.h>
@@ -713,6 +716,12 @@ struct WasmFunctionTask {
     Wasm::ImageCodeFlavor flavor;
 };
 
+struct SlowestWasmFunction {
+    uint32_t function { 0 };
+    uint32_t bodySize { 0 };
+    Seconds time { };
+};
+
 }
 
 static std::expected<std::unique_ptr<PendingWasmModule>, Wasm::ImageDeclineReason> prepareWasmModule(VM& vm, std::span<const uint8_t> source, SourceLocation location)
@@ -749,8 +758,10 @@ static bool hasSameCode(const WasmFunctionCode& a, const WasmFunctionCode& b)
         && a.directCallees == b.directCallees && a.savedRegisters == b.savedRegisters && a.usesVectors == b.usesVectors;
 }
 
-static void compileFunctions(std::span<const std::unique_ptr<PendingWasmModule>> modules, BuildContext& context)
+static SlowestWasmFunction compileFunctions(std::span<const std::unique_ptr<PendingWasmModule>> modules, BuildContext& context)
 {
+    Lock slowestLock;
+    SlowestWasmFunction slowest;
     Vector<WasmFunctionTask> tasks;
     for (auto& module : modules) {
         if (!module)
@@ -770,7 +781,12 @@ static void compileFunctions(std::span<const std::unique_ptr<PendingWasmModule>>
             bool isChecking = task.flavor == Wasm::ImageCodeFlavor::Checking;
             WasmFunctionCode& result = (isChecking ? task.module->code.functionsThatCheck : task.module->code.functions)[task.function];
             result = { };
+            MonotonicTime start = MonotonicTime::now();
             (isChecking ? task.module->checkingFailures : task.module->failures)[task.function] = task.module->compiler.compileFunction(Wasm::FunctionCodeIndex(task.function), task.flavor, context, result);
+            Seconds time = MonotonicTime::now() - start;
+            Locker locker { slowestLock };
+            if (time > slowest.time)
+                slowest = { task.function, task.bodySize, time };
         });
     };
     compile();
@@ -800,6 +816,7 @@ static void compileFunctions(std::span<const std::unique_ptr<PendingWasmModule>>
             module->checkingFailures[function] = { };
         }
     }
+    return slowest;
 }
 
 static WasmModuleOrDecline finishWasmModule(PendingWasmModule& module, const CodeTemplates& templates, BuildContext& context)
@@ -1274,11 +1291,13 @@ struct WasmModuleSet final : EarlyWasmModules {
     ~WasmModuleSet() final
     {
         JSLockHolder locker(*vm);
-        pendingModules.clear();
         vm = nullptr;
     }
 
-    void add(std::span<const uint8_t> bytes, SourceLocation location, bool isBase64)
+    // Each new module is compiled as it is added, and all of its compiler state (the validated module, the callees of its
+    // interpreter, the code and relocations of each function) is gone before the next one is read. Only the linked module stays.
+    // So the peak memory of a build is that of its largest module, not the sum of all of them.
+    void add(std::span<const uint8_t> bytes, SourceLocation location, bool isBase64, const CodeTemplates& templates, BuildContext& context, StepTimes& steps)
     {
         auto digest = Wasm::CodeInImage::digestOf(bytes);
         size_t index = modules.findIf([&](auto& known) {
@@ -1286,36 +1305,39 @@ struct WasmModuleSet final : EarlyWasmModules {
         });
         if (index == notFound) {
             index = modules.size();
-            auto module = prepareWasmModule(*vm, bytes, location);
-            modules.append(KnownModule { digest, bytes.size(), module ? Wasm::ImageDeclineReason::None : module.error() });
-            pendingModules.append(module ? WTF::move(*module) : nullptr);
+            modules.append(KnownModule { digest, bytes.size(), Wasm::ImageDeclineReason::None });
             finishedModules.append(std::nullopt);
+            compile(index, bytes, location, templates, context, steps);
         }
         mentions.append(Mention { index, location, isBase64 });
     }
 
-    void compileAddedModules(const CodeTemplates& templates, BuildContext& context)
+    void compile(size_t index, std::span<const uint8_t> bytes, SourceLocation location, const CodeTemplates& templates, BuildContext& context, StepTimes& steps)
     {
-        compileFunctions(pendingModules.span().subspan(numberCompiled), context);
-        for (size_t index = numberCompiled; index < pendingModules.size(); ++index) {
-            std::unique_ptr<PendingWasmModule> pending = WTF::move(pendingModules[index]);
-            if (!pending)
-                continue;
-            WasmModuleOrDecline module = finishWasmModule(*pending, templates, context);
-            if (module)
-                finishedModules[index] = WTF::move(*module);
-            else
-                modules[index].declineReason = module.error();
+        auto pending = prepareWasmModule(*vm, bytes, location);
+        if (!pending) {
+            modules[index].declineReason = pending.error();
+            return;
         }
-        numberCompiled = pendingModules.size();
+        size_t numberOfFunctions = (*pending)->code.functions.size();
+        SlowestWasmFunction slowest = compileFunctions(std::span<const std::unique_ptr<PendingWasmModule>>(&*pending, 1), context);
+        WasmModuleOrDecline module = finishWasmModule(**pending, templates, context);
+        if (module)
+            finishedModules[index] = WTF::move(*module);
+        else
+            modules[index].declineReason = module.error();
+        pending->reset();
+        if (steps.logs()) {
+            steps.didFinish("module"_s, toUTF8CString(index, " of ", bytes.size(), " bytes, ", numberOfFunctions, " functions",
+                module ? ""_s : ", declined"_s, " | slowest function ", slowest.function, " (", slowest.bodySize, " bytes) ", slowest.time.milliseconds(), " ms",
+                " | resident after ", PhaseTimes::residentMegabytes(), " MB | peak of the process ", PhaseTimes::peakResidentMegabytes(), " MB"));
+        }
     }
 
     RefPtr<VM> vm { VM::create(HeapType::Small) };
     Vector<KnownModule> modules;
-    Vector<std::unique_ptr<PendingWasmModule>> pendingModules;
     Vector<std::optional<Wasm::ModuleForImage>> finishedModules;
     Vector<Mention> mentions;
-    size_t numberCompiled { 0 };
 };
 
 }
@@ -1324,9 +1346,9 @@ static std::unique_ptr<WasmModuleSet> compileFileModules(const Typed::Program& p
 {
     auto set = makeUniqueWithoutFastMallocCheck<WasmModuleSet>();
     JSLockHolder locker(*set->vm);
+    StepTimes steps(context, "WebAssembly files"_s);
     for (auto& entry : program.webAssemblyModules)
-        set->add(entry.bytes, SourceLocation { entry.module.index(), 0 }, false);
-    set->compileAddedModules(templates, context);
+        set->add(entry.bytes, SourceLocation { entry.module.index(), 0 }, false, templates, context, steps);
     return set;
 }
 
@@ -1348,26 +1370,26 @@ WebAssemblyImageInputs compileWebAssemblyModules(const Typed::Program& program, 
     if (!set)
         set = compileFileModules(program, templates, context);
     JSLockHolder locker(*set->vm);
+    StepTimes steps(context, "WebAssembly embedded in the program"_s);
 
     for (size_t index = 0; index < program.strings.size(); ++index) {
         if (stringsInImage && !stringsInImage->get(index))
             continue;
         std::optional<Vector<uint8_t>> bytes = decodeEmbeddedModule(program.strings[Typed::StringID(index)]);
         if (bytes)
-            set->add(bytes->span(), noSourceLocation, true);
+            set->add(bytes->span(), noSourceLocation, true, templates, context, steps);
     }
     for (const auto& data : program.data) {
         const Typed::DataNode::Array* list = findEmbeddedModuleInData(data.root);
         if (std::optional<Vector<uint8_t>> bytes = list ? decodeEmbeddedModule(*list) : std::nullopt)
-            set->add(bytes->span(), noSourceLocation, true);
+            set->add(bytes->span(), noSourceLocation, true, templates, context, steps);
     }
     for (size_t position = 0; functions && position < functions->size(); ++position) {
         for (const ConstantData& constant : (*functions)[position].body.rareLists->constants) {
             if (constant.kind == ConstantKind::ByteLiteral && spanHasPrefix(constant.bytes.span(), std::span<const uint8_t>(headerOfWasmModule)))
-                set->add(constant.bytes.span(), noSourceLocation, true);
+                set->add(constant.bytes.span(), noSourceLocation, true, templates, context, steps);
         }
     }
-    set->compileAddedModules(templates, context);
 
     WasmSectionBuilder builder;
     for (size_t index = 0; index < set->modules.size(); ++index) {
