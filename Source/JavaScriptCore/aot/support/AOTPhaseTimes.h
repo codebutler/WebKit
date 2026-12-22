@@ -70,6 +70,7 @@ class StepTimes {
 public:
     StepTimes(const BuildContext&, ASCIILiteral name);
 
+    bool logs() const { return m_logs; }
     void didFinish(ASCIILiteral step);
     void didFinish(ASCIILiteral step, const UTF8CString& note);
 
