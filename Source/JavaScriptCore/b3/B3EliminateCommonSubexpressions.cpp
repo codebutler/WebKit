@@ -51,6 +51,7 @@
 #include <wtf/ListDump.h>
 #include <wtf/RangeSet.h>
 #include <wtf/Scope.h>
+#include <algorithm>
 
 namespace JSC::B3 {
 
@@ -58,6 +59,14 @@ namespace {
 
 namespace B3EliminateCommonSubexpressionsInternal {
 static constexpr bool verbose = false;
+
+// Eliminating a load that several matches reach makes a variable live in every block between them and
+// the load, and SSA for it costs Phis and Upsilons in proportion. A procedure spends at most this many
+// such blocks, in all; past that a search gives up beyond a short walk. Large Asyncify functions
+// otherwise eliminate thousands of loads that are each live across most of the procedure (8,068
+// variables live in 79.7 million blocks of one 39,263-block procedure, 13.1 million Phis even pruned).
+static constexpr size_t liveBlockBudget = 1 << 20;
+static constexpr size_t shortSearch = 128;
 }
 
 // FIXME: We could treat Patchpoints with a non-empty set of reads as a "memory value" and somehow
@@ -265,9 +274,14 @@ private:
             return;
         }
 
+        // A variable stands for one eliminated load, and it is read only there: only blocks from which
+        // that load is reached without passing a match need a Phi (pruned SSA). The iterated dominance
+        // frontier alone can be most of a large procedure for every variable.
         m_ssa->computePhis(
-            [&] (SSACalculator::Variable* var, BasicBlock*) -> Value* {
+            [&] (SSACalculator::Variable* var, BasicBlock* block) -> Value* {
                 const auto& resolution = m_pendingResolutions[var->index()];
+                if (!std::binary_search(resolution.liveAtHead.begin(), resolution.liveAtHead.end(), block->index()))
+                    return nullptr;
                 return m_proc.add<Value>(Phi, resolution.placeholder->type(), resolution.placeholder->origin());
             });
 
@@ -727,8 +741,14 @@ private:
         if (matches.isEmpty())
             return false;
 
+        // The variable would be live in the blocks the search walked through and in this one.
+        if (matches.size() > 1 && m_searchedBlocks.size() + 1 > m_liveBlockBudget) {
+            dataLogLnIf(B3EliminateCommonSubexpressionsInternal::verbose, "Keeping ", *m_value, " because the budget of live blocks is spent.");
+            return false;
+        }
+
         dataLogLnIf(B3EliminateCommonSubexpressionsInternal::verbose, "Eliminating ", *m_value, " due to ", pointerListDump(borrow(matches)));
-        
+
         m_changed = true;
 
         if (matches.size() == 1) {
@@ -774,7 +794,11 @@ private:
             m_ssa->newDef(var, match->owner, value);
         }
 
-        m_pendingResolutions.append({ placeholder, m_block, var });
+        Vector<unsigned> liveAtHead = WTF::move(m_searchedBlocks);
+        liveAtHead.append(m_block->index());
+        m_liveBlockBudget -= liveAtHead.size();
+        std::ranges::sort(liveAtHead);
+        m_pendingResolutions.append({ placeholder, m_block, var, WTF::move(liveAtHead) });
         ASSERT(var->index() == m_pendingResolutions.size() - 1);
         return true;
     }
@@ -806,6 +830,7 @@ private:
         worklist.pushAll(m_block->predecessors());
 
         MemoryMatches matches;
+        m_searchedBlocks.shrink(0);
 
         while (BasicBlock* block = worklist.pop()) {
             dataLogLnIf(B3EliminateCommonSubexpressionsInternal::verbose, "    Looking at ", *block);
@@ -831,7 +856,13 @@ private:
                 // cannot reliably optimize this case.
                 return { };
             }
-            
+
+            // The load is reached from here without passing a match.
+            m_searchedBlocks.append(block->index());
+            if (m_searchedBlocks.size() > std::max(m_liveBlockBudget, B3EliminateCommonSubexpressionsInternal::shortSearch)) {
+                dataLogLnIf(B3EliminateCommonSubexpressionsInternal::verbose, "    Giving up because the search is too long.");
+                return { };
+            }
             worklist.pushAll(block->predecessors());
         }
 
@@ -922,8 +953,13 @@ private:
         Value* placeholder;
         BasicBlock* useBlock;
         SSACalculator::Variable* var;
+        // Indices of the blocks the variable is live at head in, sorted.
+        Vector<unsigned> liveAtHead;
     };
     Vector<PendingResolution> m_pendingResolutions;
+    // The blocks the last findMemoryValue() walked through without finding a match.
+    Vector<unsigned> m_searchedBlocks;
+    size_t m_liveBlockBudget { B3EliminateCommonSubexpressionsInternal::liveBlockBudget };
 
     bool m_changed { false };
 };
